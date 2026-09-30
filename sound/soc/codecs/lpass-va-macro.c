@@ -204,6 +204,7 @@ enum {
 #define VA_NUM_CLKS_MAX		3
 
 struct va_macro {
+	struct lpass_macro_ssr *ssr;
 	struct device *dev;
 	unsigned long active_ch_mask[VA_MACRO_MAX_DAIS];
 	unsigned long active_ch_cnt[VA_MACRO_MAX_DAIS];
@@ -1354,24 +1355,36 @@ static int fsgen_gate_enable(struct clk_hw *hw)
 	struct regmap *regmap = va->regmap;
 	int ret, rpm_ret;
 
+	if (lpass_macro_is_ssr_down(va->ssr))
+		return -EHOSTDOWN;
+
 	ret = pm_runtime_resume_and_get(va->dev);
 	if (ret < 0)
 		return ret;
 
+	ret = lpass_macro_ssr_lock(va->ssr);
+	if (ret)
+		goto err_rpm_put;
+
 	ret = va_macro_mclk_enable(va, true);
 	if (ret) {
-		rpm_ret = pm_runtime_put_autosuspend(va->dev);
-		if (rpm_ret < 0)
-			dev_warn(va->dev,
-				 "runtime PM put failed in fsgen enable unwind: %d\n",
-				 rpm_ret);
-		return ret;
+		lpass_macro_ssr_unlock(va->ssr);
+		goto err_rpm_put;
 	}
 	if (va->has_swr_master)
 		regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
 				   CDC_VA_SWR_CLK_EN_MASK, CDC_VA_SWR_CLK_ENABLE);
 
+	lpass_macro_ssr_unlock(va->ssr);
 	return 0;
+
+err_rpm_put:
+	rpm_ret = pm_runtime_put_autosuspend(va->dev);
+	if (rpm_ret < 0)
+		dev_warn(va->dev,
+			 "runtime PM put failed in fsgen enable unwind: %d\n",
+			 rpm_ret);
+	return ret;
 }
 
 static void fsgen_gate_disable(struct clk_hw *hw)
@@ -1598,6 +1611,12 @@ static int va_macro_probe(struct platform_device *pdev)
 		goto err;
 	}
 
+	va->ssr = lpass_macro_regmap_register_ssr(dev, va->regmap);
+	if (IS_ERR(va->ssr)) {
+		ret = PTR_ERR(va->ssr);
+		goto err;
+	}
+
 	dev_set_drvdata(dev, va);
 
 	data = of_device_get_match_data(dev);
@@ -1739,6 +1758,9 @@ static int va_macro_runtime_resume(struct device *dev)
 	struct va_macro *va = dev_get_drvdata(dev);
 	int ret, sret;
 
+	if (lpass_macro_is_ssr_down(va->ssr))
+		return -EHOSTDOWN;
+
 	ret = pm_clk_resume(dev);
 	if (ret) {
 		regcache_cache_only(va->regmap, true);
@@ -1746,21 +1768,29 @@ static int va_macro_runtime_resume(struct device *dev)
 		return ret;
 	}
 
+	/* Gate prepares also lock SSR state; acquire it after CCF calls. */
+	ret = lpass_macro_ssr_lock(va->ssr);
+	if (ret)
+		goto err_clk_suspend;
+
 	regcache_cache_only(va->regmap, false);
 
 	ret = regcache_sync(va->regmap);
 	if (ret) {
 		regcache_cache_only(va->regmap, true);
 		regcache_mark_dirty(va->regmap);
-		sret = pm_clk_suspend(dev);
-		if (sret)
-			dev_err(va->dev,
-				"failed to suspend clocks after regcache sync failure: %d\n",
-				sret);
-		return ret;
 	}
+	lpass_macro_ssr_unlock(va->ssr);
+	if (!ret)
+		return 0;
 
-	return 0;
+err_clk_suspend:
+	sret = pm_clk_suspend(dev);
+	if (sret)
+		dev_err(va->dev,
+			"failed to suspend clocks after resume failure: %d\n",
+			sret);
+	return ret;
 }
 
 

@@ -637,6 +637,7 @@ enum {
 };
 
 struct rx_macro {
+	struct lpass_macro_ssr *ssr;
 	struct device *dev;
 	int comp_enabled[RX_MACRO_COMP_MAX];
 	/* Main path clock users count */
@@ -2085,7 +2086,12 @@ static int rx_macro_mclk_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		return rx_macro_mclk_enable(rx, true);
+		ret = lpass_macro_ssr_lock(rx->ssr);
+		if (ret)
+			return ret;
+		ret = rx_macro_mclk_enable(rx, true);
+		lpass_macro_ssr_unlock(rx->ssr);
+		return ret;
 	case SND_SOC_DAPM_POST_PMD:
 		return rx_macro_mclk_enable(rx, false);
 	default:
@@ -3675,12 +3681,22 @@ static int swclk_gate_enable(struct clk_hw *hw)
 	struct rx_macro *rx = to_rx_macro(hw);
 	int ret;
 
+	if (lpass_macro_is_ssr_down(rx->ssr))
+		return -EHOSTDOWN;
+
 	ret = pm_runtime_resume_and_get(rx->dev);
 	if (ret < 0)
 		return ret;
 
+	ret = lpass_macro_ssr_lock(rx->ssr);
+	if (ret) {
+		pm_runtime_put_autosuspend(rx->dev);
+		return ret;
+	}
+
 	ret = rx_macro_mclk_enable(rx, true);
 	if (ret) {
+		lpass_macro_ssr_unlock(rx->ssr);
 		clk_disable_unprepare(rx->mclk);
 		return ret;
 	}
@@ -3688,6 +3704,7 @@ static int swclk_gate_enable(struct clk_hw *hw)
 	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
 			   CDC_RX_SWR_CLK_EN_MASK, 1);
 
+	lpass_macro_ssr_unlock(rx->ssr);
 	return 0;
 }
 
@@ -3865,6 +3882,10 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(rx->regmap))
 		return PTR_ERR(rx->regmap);
 
+	rx->ssr = lpass_macro_regmap_register_ssr(dev, rx->regmap);
+	if (IS_ERR(rx->ssr))
+		return PTR_ERR(rx->ssr);
+
 	dev_set_drvdata(dev, rx);
 
 	rx->dev = dev;
@@ -3977,10 +3998,20 @@ static int rx_macro_runtime_resume(struct device *dev)
 	struct rx_macro *rx = dev_get_drvdata(dev);
 	int ret;
 
+	if (lpass_macro_is_ssr_down(rx->ssr))
+		return -EHOSTDOWN;
+
 	ret = pm_clk_resume(dev);
 	if (ret) {
 		regcache_cache_only(rx->regmap, true);
 		regcache_mark_dirty(rx->regmap);
+		return ret;
+	}
+
+	/* Gate prepares also lock SSR state; acquire it after CCF calls. */
+	ret = lpass_macro_ssr_lock(rx->ssr);
+	if (ret) {
+		pm_clk_suspend(dev);
 		return ret;
 	}
 
@@ -3989,11 +4020,12 @@ static int rx_macro_runtime_resume(struct device *dev)
 	if (ret) {
 		regcache_cache_only(rx->regmap, true);
 		regcache_mark_dirty(rx->regmap);
-		pm_clk_suspend(dev);
-		return ret;
 	}
+	lpass_macro_ssr_unlock(rx->ssr);
+	if (ret)
+		pm_clk_suspend(dev);
 
-	return 0;
+	return ret;
 }
 
 static const struct dev_pm_ops rx_macro_pm_ops = {
