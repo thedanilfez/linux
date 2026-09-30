@@ -1169,7 +1169,7 @@ static int q6afe_port_set_param(struct q6afe_port *port, void *data,
 			       psize, port->token);
 }
 
-static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
+int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 				   int param_id, int module_id, int psize)
 {
 	struct afe_port_cmd_set_param_v2 *param;
@@ -1215,6 +1215,7 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(q6afe_port_set_param_v2);
 
 static int q6afe_port_set_lpass_clock(struct q6afe_port *port,
 				 struct afe_clk_cfg *cfg)
@@ -1699,8 +1700,8 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 	dma_cfg->bit_width = cfg->bit_width;
 	dma_cfg->data_format = cfg->data_format;
 	dma_cfg->num_channels = cfg->num_channels;
-	if (!cfg->active_channels_mask)
-		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
+	dma_cfg->active_channels_mask = cfg->active_channels_mask ?:
+		(1 << cfg->num_channels) - 1;
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
 /**
