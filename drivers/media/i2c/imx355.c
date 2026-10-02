@@ -125,6 +125,16 @@ struct imx355_clk_params {
 	u16 extclk_freq;	/* External clock (MHz) in 8.8 fixed point) */
 	u16 pll_op_mpy[2];	/* OP system PLL multiplier */
 	u8 pll_op_prediv[2];	/* OP system pre PLL d */
+	const struct cci_reg_sequence *regs;
+	unsigned int num_regs;
+};
+
+/* data from downstream */
+static const struct cci_reg_sequence imx355_345mhz_regs[] = {
+	{ CCI_REG8(0x6835), 0x00 },
+	{ CCI_REG8(0x6836), 0x00 },
+	{ CCI_REG8(0x684d), 0x00 },
+	{ CCI_REG8(0x684e), 0x00 },
 };
 
 /*
@@ -134,6 +144,7 @@ struct imx355_clk_params {
  * In 2 lane mode the MIPI rate is 444MHz (888Mbit/s) and pixel rate
  * 177.6MPix/s with a 24MHz clock, and 441.6MHz (883.2Mbit/s) and 176.6MPix/s
  * with a 19.2MHz clock.
+ * Some 19.2MHz modules run 4 lanes at 345.6MHz (691.2Mbit/s) instead.
  */
 static const struct imx355_clk_params imx355_clk_params[] = {
 	{
@@ -141,6 +152,14 @@ static const struct imx355_clk_params imx355_clk_params[] = {
 		.extclk_freq = 0x1333,
 		.pll_op_mpy = { 75, 92 },
 		.pll_op_prediv = { 2, 2 }
+	},
+	{
+		.ext_clk = 19200000,
+		.extclk_freq = 0x1333,
+		.pll_op_mpy = { 108, 92 },
+		.pll_op_prediv = { 3, 2 },
+		.regs = imx355_345mhz_regs,
+		.num_regs = ARRAY_SIZE(imx355_345mhz_regs),
 	},
 	{
 		.ext_clk = 24000000,
@@ -816,6 +835,8 @@ static int imx355_start_streaming(struct imx355 *imx355)
 	/* Global Setting */
 	cci_multi_reg_write(imx355->regmap, imx355_global_regs,
 			    ARRAY_SIZE(imx355_global_regs), &ret);
+	cci_multi_reg_write(imx355->regmap, imx355->clk_params->regs,
+			    imx355->clk_params->num_regs, &ret);
 
 	/* Apply values of current mode */
 	state = v4l2_subdev_get_locked_active_state(&imx355->sd);
@@ -985,10 +1006,13 @@ static int imx355_power_off(struct device *dev)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx355 *imx355 = to_imx355(sd);
 
+	int i;
+
 	gpiod_set_value_cansleep(imx355->reset_gpio, 1);
 
-	regulator_bulk_disable(ARRAY_SIZE(imx355_supplies), imx355->supplies);
 	clk_disable_unprepare(imx355->clk);
+	for (i = ARRAY_SIZE(imx355_supplies) - 1; i >= 0; i--)
+		regulator_disable(imx355->supplies[i].consumer);
 
 	return 0;
 }
@@ -998,27 +1022,32 @@ static int imx355_power_on(struct device *dev)
 	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx355 *imx355 = to_imx355(sd);
-	int ret;
+	int i, ret;
 
-	ret = clk_prepare_enable(imx355->clk);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable clocks");
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx355_supplies),
-				    imx355->supplies);
-	if (ret) {
-		dev_err_probe(dev, ret, "failed to enable regulators");
-		goto error_disable_clocks;
+	for (i = 0; i < ARRAY_SIZE(imx355_supplies); i++) {
+		ret = regulator_enable(imx355->supplies[i].consumer);
+		if (ret) {
+			dev_err_probe(dev, ret, "failed to enable %s\n",
+				      imx355->supplies[i].supply);
+			goto error_disable_regulators;
+		}
 	}
 
-	usleep_range(1000, 2000);
+	usleep_range(10000, 11000);
+	ret = clk_prepare_enable(imx355->clk);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to enable clock\n");
+		goto error_disable_regulators;
+	}
+
 	gpiod_set_value_cansleep(imx355->reset_gpio, 0);
 	usleep_range(10000, 11000);
 
 	return 0;
 
-error_disable_clocks:
-	clk_disable_unprepare(imx355->clk);
+error_disable_regulators:
+	while (i--)
+		regulator_disable(imx355->supplies[i].consumer);
 	return ret;
 }
 
@@ -1130,9 +1159,10 @@ static struct imx355_hwcfg *imx355_get_hwcfg(struct imx355 *imx355)
 	struct v4l2_fwnode_endpoint bus_cfg = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY
 	};
-	const struct imx355_clk_params *clk = imx355->clk_params;
+	const struct imx355_clk_params *clk;
 	struct fwnode_handle *ep;
 	struct fwnode_handle *fwnode = dev_fwnode(dev);
+	unsigned int i, j;
 	int lane_idx;
 	int ret;
 
@@ -1158,8 +1188,25 @@ static struct imx355_hwcfg *imx355_get_hwcfg(struct imx355 *imx355)
 	cfg->num_lanes = bus_cfg.bus.mipi_csi2.num_data_lanes;
 
 	lane_idx = cfg->num_lanes == 4 ? 0 : 1;
-	cfg->link_freq_menu = (clk->ext_clk * clk->pll_op_mpy[lane_idx]) /
-			      (clk->pll_op_prediv[lane_idx] * 2);
+	for (i = 0; i < ARRAY_SIZE(imx355_clk_params); i++) {
+		clk = &imx355_clk_params[i];
+		if (clk->ext_clk != imx355->clk_params->ext_clk)
+			continue;
+
+		cfg->link_freq_menu = (clk->ext_clk * clk->pll_op_mpy[lane_idx]) /
+				      (clk->pll_op_prediv[lane_idx] * 2);
+		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++)
+			if (bus_cfg.link_frequencies[j] == cfg->link_freq_menu)
+				break;
+		if (j < bus_cfg.nr_of_link_frequencies)
+			break;
+	}
+	if (i == ARRAY_SIZE(imx355_clk_params)) {
+		dev_err(dev, "no supported link frequency\n");
+		goto out_err;
+	}
+	imx355->clk_params = clk;
+
 	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
 				       bus_cfg.nr_of_link_frequencies,
 				       &cfg->link_freq_menu, 1,
