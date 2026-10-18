@@ -42,6 +42,8 @@
 #define QG_SAMPLE_COUNT_MASK	GENMASK(2, 0)
 #define QG_S2_CTL3		0x52
 #define QG_S3_IBAT_CTL1		0x5d
+#define QG_S3_ENTRY_IBAT	0x5e
+#define QG_S3_EXIT_IBAT		0x5f
 #define QG_PON_OCV_V		0x70
 #define QG_GOOD_OCV_V		0x74
 #define QG_AVG_V		0x80
@@ -508,7 +510,14 @@ static int qg_configure(struct qcom_qg *qg, int fifo, int count, int ms)
 	if (!ret)
 		ret = regmap_update_bits(qg->regmap,
 					 qg->base + QG_S3_IBAT_CTL1,
-					 GENMASK(2, 0), fifo > 3 ? 2 : 0);
+					 GENMASK(2, 0), fifo > 3 ? 1 : 0);
+	/* 25 mA S3 entry and 45 mA exit, exit is an offset from entry. */
+	if (!ret)
+		ret = regmap_write(qg->regmap, qg->base + QG_S3_ENTRY_IBAT,
+				   25000 / 610);
+	if (!ret)
+		ret = regmap_write(qg->regmap, qg->base + QG_S3_EXIT_IBAT,
+				   (45000 - 24400) / 610);
 	if (!ret)
 		ret = regmap_write(qg->regmap, qg->base + QG_S2_CTL3, ms / 10);
 	release = qg_master_hold(qg, false);
@@ -1035,22 +1044,15 @@ static int qg_suspend(struct device *dev)
 {
 	struct qcom_qg *qg = dev_get_drvdata(dev);
 	bool changed = false;
-	int ret, status, save_ret = 0;
+	int ret, save_ret = 0;
 
 	disable_irq(qg->fifo_irq);
 	disable_irq(qg->ocv_irq);
 	mutex_lock(&qg->lock);
-	ret = qg_status(qg, &status);
-	if (ret)
-		goto out;
+	/* Restart the FIFO so S3 entry can qualify before the next FIFO-done. */
 	ret = qg_drain(qg, &changed);
-	if (ret)
-		goto out;
-	if (status != POWER_SUPPLY_STATUS_CHARGING)
-		ret = qg_configure(qg, 8, 256, 200);
 	if (!ret)
 		save_ret = qg_sdam_save(qg);
-out:
 	mutex_unlock(&qg->lock);
 	enable_irq(qg->ocv_irq);
 	enable_irq(qg->fifo_irq);
@@ -1073,9 +1075,7 @@ static int qg_resume(struct device *dev)
 	ret = qg_drain(qg, &changed);
 	if (ret)
 		dev_warn_ratelimited(dev, "Failed to read suspend samples: %d\n", ret);
-	ret = qg_configure(qg, 5, 128, 100);
-	if (!ret)
-		ret = qg_update_ocv(qg, &changed);
+	ret = qg_update_ocv(qg, &changed);
 	if (!ret)
 		ret = qg_update_status(qg);
 	if (!ret)
