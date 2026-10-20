@@ -173,6 +173,12 @@ static u32 rpmh_rsc_reg_offset_ver_2_7[] = {
 	[RSC_DRV_CMD_RESP_DATA]		= 0x40,
 };
 
+/* SoCs whose AOP firmware never responds to read requests */
+static const char *const rpmh_rsc_no_read_machines[] = {
+	"qcom,sm7150",
+	NULL
+};
+
 static u32 rpmh_rsc_reg_offset_ver_3_0[] = {
 	[RSC_DRV_TCS_OFFSET]		= 672,
 	[RSC_DRV_CMD_OFFSET]		= 24,
@@ -655,6 +661,10 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	might_sleep();
 
+	/* An unanswered read would hold its TCS forever. */
+	if (msg->is_read && drv->no_read)
+		return -EOPNOTSUPP;
+
 	tcs = get_tcs_for_msg(drv, msg);
 	if (IS_ERR(tcs))
 		return PTR_ERR(tcs);
@@ -1095,6 +1105,8 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		drv->regs = rpmh_rsc_reg_offset_ver_3_0;
 	else
 		drv->regs = rpmh_rsc_reg_offset_ver_2_7;
+
+	drv->no_read = of_machine_compatible_match(rpmh_rsc_no_read_machines);
 
 	ret = rpmh_probe_tcs_config(pdev, drv);
 	if (ret)
