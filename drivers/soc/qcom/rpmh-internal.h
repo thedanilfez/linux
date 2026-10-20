@@ -116,6 +116,7 @@ struct rsc_ver {
  *                      slot
  * @client:             Handle to the DRV's client.
  * @dev:                RSC device.
+ * @no_read:            Firmware never completes read requests.
  */
 struct rsc_drv {
 	const char *name;
@@ -134,6 +135,7 @@ struct rsc_drv {
 	struct device *dev;
 	struct rsc_ver ver;
 	u32 *regs;
+	bool no_read;
 };
 
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
