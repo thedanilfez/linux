@@ -124,6 +124,7 @@ struct rsc_ver {
  * @dev:                RSC device.
  * @ver:                HW version of the RSC controller.
  * @regs:               Pointer to the register offset table for this version.
+ * @no_read:            Firmware never completes read requests.
  */
 struct rsc_drv {
 	const char *name;
@@ -142,6 +143,7 @@ struct rsc_drv {
 	struct device *dev;
 	struct rsc_ver ver;
 	u32 *regs;
+	bool no_read;
 };
 
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg);
