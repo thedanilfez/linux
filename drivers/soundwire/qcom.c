@@ -717,13 +717,16 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
 	struct qcom_swrm_ctrl *ctrl = dev_id;
 	int ret;
 
+	if (READ_ONCE(ctrl->removing))
+		return IRQ_HANDLED;
+
 	ret = pm_runtime_get_sync(ctrl->dev);
 	if (ret < 0 && ret != -EACCES) {
 		dev_err_ratelimited(ctrl->dev,
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
 		pm_runtime_put_noidle(ctrl->dev);
-		return ret;
+		return IRQ_NONE;
 	}
 
 	if (ctrl->wake_irq > 0) {
@@ -840,7 +843,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 						ctrl->intr_mask);
 				break;
 			case SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH:
-				dev_err_ratelimited(ctrl->dev,
+				dev_dbg_ratelimited(ctrl->dev,
 					"%s: SWR read enable valid mismatch\n",
 					__func__);
 				ctrl->intr_mask &=
@@ -894,8 +897,9 @@ static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
 	int comp_sts;
 
 	do {
-		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_FRAME_GEN_ENABLED],
-			       &comp_sts);
+		if (ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_FRAME_GEN_ENABLED],
+				   &comp_sts))
+			return false;
 		if (comp_sts & SWRM_FRM_GEN_ENABLED)
 			return true;
 
@@ -1589,9 +1593,13 @@ static int qcom_swrm_ssr_notify(struct notifier_block *nb,
 
 	if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
 		WRITE_ONCE(ctrl->removing, true);
+		/* Keep slaves from resuming a controller whose DSP clocks are gone. */
+		pm_suspend_ignore_children(ctrl->dev, true);
 		disable_irq(ctrl->irq);
 		if (ctrl->wake_irq > 0)
 			disable_irq(ctrl->wake_irq);
+		complete_all(&ctrl->broadcast);
+		complete_all(&ctrl->enumeration);
 		sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
 	}
 	/* Managed supplier links re-probe this controller with the new clocks. */
@@ -1862,6 +1870,7 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 	WRITE_ONCE(ctrl->removing, true);
 	pm_runtime_disable(ctrl->dev);
 	sdw_bus_master_delete(&ctrl->bus);
+	pm_suspend_ignore_children(ctrl->dev, false);
 	if (!pm_runtime_status_suspended(ctrl->dev))
 		clk_disable_unprepare(ctrl->hclk);
 	pm_runtime_set_suspended(ctrl->dev);

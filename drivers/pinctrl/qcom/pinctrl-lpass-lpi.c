@@ -9,6 +9,7 @@
 #include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/cleanup.h>
@@ -496,12 +497,55 @@ err_pinctrl:
 	return ret;
 }
 
+static int lpi_pinctrl_link_clock_suppliers(struct device *dev)
+{
+	struct of_phandle_args args;
+	struct platform_device *supplier;
+	struct device_link *link;
+	int i, ret;
+
+	for (i = 0; ; i++) {
+		ret = of_parse_phandle_with_args(dev->of_node, "clocks",
+						 "#clock-cells", i, &args);
+		if (ret == -ENOENT)
+			return 0;
+		if (ret)
+			return ret;
+
+		/* APR/GPR clock devices disappear on a DSP restart. */
+		if (!of_device_is_compatible(args.np, "qcom,q6afe-clocks") &&
+		    !of_device_is_compatible(args.np, "qcom,q6prm-lpass-clocks")) {
+			of_node_put(args.np);
+			continue;
+		}
+
+		supplier = of_find_device_by_node(args.np);
+		of_node_put(args.np);
+		if (!supplier)
+			return -EPROBE_DEFER;
+		if (!device_is_bound(&supplier->dev)) {
+			put_device(&supplier->dev);
+			return -EPROBE_DEFER;
+		}
+
+		link = device_link_add(dev, &supplier->dev,
+				       DL_FLAG_AUTOPROBE_CONSUMER);
+		put_device(&supplier->dev);
+		if (!link)
+			return -EINVAL;
+	}
+}
+
 int lpi_pinctrl_probe(struct platform_device *pdev)
 {
 	const struct lpi_pinctrl_variant_data *data;
 	struct device *dev = &pdev->dev;
 	struct lpi_pinctrl *pctrl;
 	int ret;
+
+	ret = lpi_pinctrl_link_clock_suppliers(dev);
+	if (ret)
+		return ret;
 
 	pctrl = devm_kzalloc(dev, sizeof(*pctrl), GFP_KERNEL);
 	if (!pctrl)
@@ -541,6 +585,7 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_suspended(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;

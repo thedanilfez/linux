@@ -2094,7 +2094,11 @@ static int rx_macro_mclk_event(struct snd_soc_dapm_widget *w,
 		lpass_macro_ssr_unlock(rx->ssr);
 		return ret;
 	case SND_SOC_DAPM_POST_PMD:
-		return rx_macro_mclk_enable(rx, false);
+		if (lpass_macro_ssr_lock(rx->ssr))
+			return 0;
+		ret = rx_macro_mclk_enable(rx, false);
+		lpass_macro_ssr_unlock(rx->ssr);
+		return ret;
 	default:
 		dev_err(component->dev, "%s: invalid DAPM event %d\n", __func__, event);
 		ret = -EINVAL;
@@ -3713,22 +3717,27 @@ static void swclk_gate_disable(struct clk_hw *hw)
 {
 	struct rx_macro *rx = to_rx_macro(hw);
 
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, 
-			   CDC_RX_SWR_CLK_EN_MASK, 0);
-
-	rx_macro_mclk_enable(rx, false);
+	if (!lpass_macro_ssr_lock(rx->ssr)) {
+		regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+				   CDC_RX_SWR_CLK_EN_MASK, 0);
+		rx_macro_mclk_enable(rx, false);
+		lpass_macro_ssr_unlock(rx->ssr);
+	}
 	pm_runtime_put_autosuspend(rx->dev);
 }
 
 static int swclk_gate_is_enabled(struct clk_hw *hw)
 {
 	struct rx_macro *rx = to_rx_macro(hw);
-	int ret, val;
+	int val = 0;
 
-	regmap_read(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, &val);
-	ret = val & BIT(0);
+	if (lpass_macro_is_ssr_down(rx->ssr))
+		return 0;
 
-	return ret;
+	if (regmap_read(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, &val))
+		return 0;
+
+	return val & BIT(0);
 }
 
 static unsigned long swclk_recalc_rate(struct clk_hw *hw,

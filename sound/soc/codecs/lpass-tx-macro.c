@@ -751,7 +751,11 @@ static int tx_macro_mclk_event(struct snd_soc_dapm_widget *w,
 		lpass_macro_ssr_unlock(tx->ssr);
 		return ret;
 	case SND_SOC_DAPM_POST_PMD:
-		return tx_macro_mclk_enable(tx, false);
+		if (lpass_macro_ssr_lock(tx->ssr))
+			return 0;
+		ret = tx_macro_mclk_enable(tx, false);
+		lpass_macro_ssr_unlock(tx->ssr);
+		return ret;
 	default:
 		break;
 	}
@@ -2189,22 +2193,27 @@ static void swclk_gate_disable(struct clk_hw *hw)
 	struct tx_macro *tx = to_tx_macro(hw);
 	struct regmap *regmap = tx->regmap;
 
-	regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_TX_SWR_CLK_EN_MASK, 0x0);
-
-	tx_macro_mclk_enable(tx, false);
+	if (!lpass_macro_ssr_lock(tx->ssr)) {
+		regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+				   CDC_TX_SWR_CLK_EN_MASK, 0x0);
+		tx_macro_mclk_enable(tx, false);
+		lpass_macro_ssr_unlock(tx->ssr);
+	}
 	pm_runtime_put_autosuspend(tx->dev);
 }
 
 static int swclk_gate_is_enabled(struct clk_hw *hw)
 {
 	struct tx_macro *tx = to_tx_macro(hw);
-	int ret, val;
+	int val = 0;
 
-	regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL, &val);
-	ret = val & BIT(0);
+	if (lpass_macro_is_ssr_down(tx->ssr))
+		return 0;
 
-	return ret;
+	if (regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL, &val))
+		return 0;
+
+	return val & BIT(0);
 }
 
 static unsigned long swclk_recalc_rate(struct clk_hw *hw,

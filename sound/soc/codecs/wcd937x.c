@@ -202,22 +202,6 @@ static const struct regmap_irq wcd937x_irqs[WCD937X_NUM_IRQS] = {
 	REGMAP_IRQ_REG(WCD937X_IRQ_HPHR_SURGE_DET_INT, 2, BIT(3)),
 };
 
-static int wcd937x_handle_post_irq(void *data)
-{
-	struct wcd937x_priv *wcd937x;
-
-	if (data)
-		wcd937x = (struct wcd937x_priv *)data;
-	else
-		return IRQ_HANDLED;
-
-	regmap_write(wcd937x->regmap, WCD937X_DIGITAL_INTR_CLEAR_0, 0);
-	regmap_write(wcd937x->regmap, WCD937X_DIGITAL_INTR_CLEAR_1, 0);
-	regmap_write(wcd937x->regmap, WCD937X_DIGITAL_INTR_CLEAR_2, 0);
-
-	return IRQ_HANDLED;
-}
-
 static const u32 wcd937x_config_regs[] = {
 	WCD937X_DIGITAL_INTR_LEVEL_0,
 };
@@ -236,8 +220,6 @@ static const struct regmap_irq_chip wcd937x_regmap_irq_chip = {
 	.num_config_bases = ARRAY_SIZE(wcd937x_config_regs),
 	.num_config_regs = 1,
 	.runtime_pm = true,
-	.handle_post_irq = wcd937x_handle_post_irq,
-	.irq_drv_data = NULL,
 };
 
 static void wcd937x_io_init(struct regmap *regmap)
@@ -294,7 +276,7 @@ static int wcd937x_rx_clk_enable(struct snd_soc_component *component)
 {
 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
 
-	if (atomic_read(&wcd937x->rx_clk_cnt))
+	if (atomic_inc_return(&wcd937x->rx_clk_cnt) > 1)
 		return 0;
 
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_DIG_CLK_CTL, BIT(3), BIT(3));
@@ -304,8 +286,6 @@ static int wcd937x_rx_clk_enable(struct snd_soc_component *component)
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_RX1_CTL, BIT(6), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_RX2_CTL, BIT(6), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_ANA_CLK_CTL, BIT(1), BIT(1));
-
-	atomic_inc(&wcd937x->rx_clk_cnt);
 
 	return 0;
 }
@@ -319,7 +299,8 @@ static int wcd937x_rx_clk_disable(struct snd_soc_component *component)
 		return 0;
 	}
 
-	atomic_dec(&wcd937x->rx_clk_cnt);
+	if (atomic_dec_return(&wcd937x->rx_clk_cnt) > 0)
+		return 0;
 
 	snd_soc_component_update_bits(component, WCD937X_ANA_RX_SUPPLIES, BIT(0), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_ANA_CLK_CTL, BIT(1), 0x00);
@@ -1062,7 +1043,7 @@ static int wcd937x_micbias_control(struct snd_soc_component *component,
 		break;
 	case MICB_PULLUP_DISABLE:
 		if (wcd937x->pullup_ref[micb_index] > 0)
-			wcd937x->pullup_ref[micb_index]++;
+			wcd937x->pullup_ref[micb_index]--;
 		if (wcd937x->pullup_ref[micb_index] == 0 &&
 		    wcd937x->micb_ref[micb_index] == 0)
 			snd_soc_component_update_bits(component, micb_reg,
@@ -1321,12 +1302,10 @@ static int wcd937x_get_swr_port(struct snd_kcontrol *kcontrol,
 	struct wcd937x_sdw_priv *wcd;
 	int dai_id = mixer->shift;
 	int ch_idx = mixer->reg;
-	int portidx;
 
 	wcd = wcd937x->sdw_priv[dai_id];
-	portidx = wcd->ch_info[ch_idx].port_num;
 
-	ucontrol->value.integer.value[0] = wcd->port_enable[portidx];
+	ucontrol->value.integer.value[0] = wcd->port_enable[ch_idx];
 
 	return 0;
 }
@@ -1349,12 +1328,10 @@ static int wcd937x_set_swr_port(struct snd_kcontrol *kcontrol,
 
 	enable = ucontrol->value.integer.value[0];
 
-	if (enable == wcd->port_enable[portidx]) {
-		wcd937x_connect_port(wcd, portidx, ch_idx, enable);
+	if (enable == wcd->port_enable[ch_idx])
 		return 0;
-	}
 
-	wcd->port_enable[portidx] = enable;
+	wcd->port_enable[ch_idx] = enable;
 	wcd937x_connect_port(wcd, portidx, ch_idx, enable);
 
 	return 1;
@@ -1526,10 +1503,10 @@ static int wcd937x_mbhc_micb_ctrl_threshold_mic(struct snd_soc_component *compon
 	 * voltage needed to detect threshold microphone, then do
 	 * not change the micbias, just return.
 	 */
-	if (wcd937x->common.micb_mv[2] >= WCD_MBHC_THR_HS_MICB_MV)
+	if (wcd937x->common.micb_mv[1] >= WCD_MBHC_THR_HS_MICB_MV)
 		return 0;
 
-	micb_mv = req_en ? WCD_MBHC_THR_HS_MICB_MV : wcd937x->common.micb_mv[2];
+	micb_mv = req_en ? WCD_MBHC_THR_HS_MICB_MV : wcd937x->common.micb_mv[1];
 
 	return wcd937x_mbhc_micb_adjust_voltage(component, micb_mv, MIC_BIAS_2);
 }
@@ -2419,7 +2396,6 @@ static const struct snd_soc_dapm_route wcd937x_audio_map[] = {
 
 static const struct snd_soc_dapm_route wcd9375_audio_map[] = {
 	{ "ADC3_OUTPUT", NULL, "ADC3_MIXER" },
-	{ "ADC3_OUTPUT", NULL, "ADC3_MIXER" },
 	{ "ADC3_MIXER", "Switch", "ADC3 REQ" },
 	{ "ADC3 REQ", NULL, "ADC3" },
 	{ "ADC3", NULL, "AMIC4" },
@@ -2701,6 +2677,8 @@ static bool wcd937x_swap_gnd_mic(struct snd_soc_component *component)
 	struct wcd937x_priv *wcd937x;
 
 	wcd937x = snd_soc_component_get_drvdata(component);
+	if (!wcd937x->us_euro_gpio)
+		return false;
 
 	value = gpiod_get_value(wcd937x->us_euro_gpio);
 	gpiod_set_value(wcd937x->us_euro_gpio, !value);
@@ -2850,7 +2828,9 @@ static int wcd937x_bind(struct device *dev)
 	wcd937x->sdw_priv[AIF1_CAP]->wcd937x = wcd937x;
 	wcd937x->tx_sdw_dev = dev_to_sdw_dev(wcd937x->txdev);
 
-	/* The codec is held in reset since probe or the last unbind. */
+	/* Pulse reset once both SoundWire slaves exist. */
+	gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
+	usleep_range(20, 30);
 	gpiod_set_value_cansleep(wcd937x->reset_gpio, 0);
 	usleep_range(20, 30);
 
@@ -2939,6 +2919,7 @@ err_remove_link2:
 err_remove_link1:
 	device_link_remove(wcd937x->rxdev, wcd937x->txdev);
 err_put_txdev:
+	gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
 	put_device(wcd937x->txdev);
 	wcd937x->txdev = NULL;
 	wcd937x->tx_sdw_dev = NULL;
@@ -2956,6 +2937,7 @@ err_component_unbind:
 static void wcd937x_unbind(struct device *dev)
 {
 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dev);
+	bool sdw_attached = wcd937x->tx_sdw_dev->status != SDW_SLAVE_UNATTACHED;
 
 	snd_soc_unregister_component(dev);
 	wcd937x_irq_exit(wcd937x);
@@ -2963,8 +2945,9 @@ static void wcd937x_unbind(struct device *dev)
 	device_link_remove(dev, wcd937x->rxdev);
 	device_link_remove(wcd937x->rxdev, wcd937x->txdev);
 	component_unbind_all(dev, wcd937x);
-	/* Keep the codec quiet while the SoundWire buses are gone. */
-	gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
+	/* Avoid touching LPI reset GPIO when the bus is already down for SSR. */
+	if (sdw_attached)
+		gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
 	put_device(wcd937x->txdev);
 	put_device(wcd937x->rxdev);
 	wcd937x->txdev = NULL;
@@ -2973,6 +2956,13 @@ static void wcd937x_unbind(struct device *dev)
 	wcd937x->sdw_priv[AIF1_CAP] = NULL;
 	wcd937x->sdw_priv[AIF1_PB] = NULL;
 	wcd937x->regmap = NULL;
+	atomic_set(&wcd937x->rx_clk_cnt, 0);
+	atomic_set(&wcd937x->ana_clk_count, 0);
+	memset(wcd937x->micb_ref, 0, sizeof(wcd937x->micb_ref));
+	memset(wcd937x->pullup_ref, 0, sizeof(wcd937x->pullup_ref));
+	wcd937x->status_mask = 0;
+	wcd937x->comp1_enable = false;
+	wcd937x->comp2_enable = false;
 }
 
 static const struct component_master_ops wcd937x_comp_ops = {
@@ -3035,7 +3025,8 @@ static int wcd937x_probe(struct platform_device *pdev)
 				"us-euro swap Control GPIO not found\n");
 
 	cfg = &wcd937x->mbhc_cfg;
-	cfg->swap_gnd_mic = wcd937x_swap_gnd_mic;
+	if (wcd937x->us_euro_gpio)
+		cfg->swap_gnd_mic = wcd937x_swap_gnd_mic;
 
 	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(wcd937x_supplies),
 					     wcd937x_supplies);
@@ -3050,7 +3041,7 @@ static int wcd937x_probe(struct platform_device *pdev)
 	cfg->anc_micbias = MIC_BIAS_2;
 	cfg->v_hs_max = WCD_MBHC_HS_V_MAX;
 	cfg->num_btn = WCD937X_MBHC_MAX_BUTTONS;
-	cfg->micb_mv = wcd937x->common.micb_mv[2];
+	cfg->micb_mv = wcd937x->common.micb_mv[1];
 	cfg->linein_th = 5000;
 	cfg->hs_thr = 1700;
 	cfg->hph_thr = 50;

@@ -185,12 +185,14 @@
 		audio-routing = "AMIC1", "MIC BIAS1",
 				"AMIC2", "MIC BIAS2",
 				"AMIC3", "MIC BIAS3",
+				"AMIC4", "MIC BIAS3",
 				/* bolero RX macro -> WCD9375 analog inputs */
 				"IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
 				"IN3_AUX", "AUX_OUT",
 				"TX SWR_ADC0", "ADC1_OUTPUT",
-				"TX SWR_ADC2", "ADC2_OUTPUT";
+				"TX SWR_ADC2", "ADC2_OUTPUT",
+				"TX SWR_ADC3", "ADC3_OUTPUT";
 
 		mm1-dai-link {
 			link-name = "MultiMedia1";
@@ -275,7 +277,7 @@
 	};
 
 	wcd9375: audio-codec-0 {
-		compatible = "qcom,wcd9375-codec";
+		compatible = "qcom,wcd9375-codec", "qcom,wcd9370-codec";
 
 		reset-gpios = <&lpass_tlmm 6 GPIO_ACTIVE_LOW>;
 
@@ -782,8 +784,8 @@
 		compatible = "sdw20217010a00";
 		reg = <0 3>;
 
-		qcom,tx-port-mapping = <2 2 3 4>;
-		qcom,tx-channel-mapping = /bits/ 8 <1 2 1 1 2 3 3 4 1 2 3 4>;
+		qcom,tx-port-mapping = <2 3 4 5>;
+		qcom,tx-channel-mapping = /bits/ 8 <1 1 2 1 2 3 3 4 1 2 3 4>;
 	};
 };
 

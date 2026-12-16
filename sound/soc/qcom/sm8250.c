@@ -50,10 +50,21 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
-	if (cpu_dai->id == USB_RX)
+	switch (cpu_dai->id) {
+	case USB_RX:
 		qcom_snd_usb_offload_jack_remove(rtd,
 						 &data->usb_offload_jack_setup);
-
+		break;
+	case LPI_MI2S_RX_0:
+	case TX_CODEC_DMA_TX_0:
+	case TX_CODEC_DMA_TX_1:
+	case TX_CODEC_DMA_TX_2:
+	case TX_CODEC_DMA_TX_3:
+		qcom_snd_headset_jack_cleanup(rtd);
+		break;
+	default:
+		break;
+	}
 }
 
 static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -76,6 +87,9 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		int i, ret;
 
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			/* Query TX-MACRO only; SoundWire codecs return port bitmaps. */
+			if (strcmp(codec_dai->component->name, "TX-MACRO"))
+				continue;
 			ret = snd_soc_dai_get_channel_map(codec_dai, &tx_num, tx_slot,
 							 &rx_num, rx_slot);
 			if (ret && ret != -ENOTSUPP)
@@ -202,6 +216,7 @@ static int sm8250_snd_remove(struct snd_soc_card *card)
 {
 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(card);
 
+	memset(data->stream_prepared, 0, sizeof(data->stream_prepared));
 	data->jack_setup = false;
 
 	return 0;
