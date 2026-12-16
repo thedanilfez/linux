@@ -78,6 +78,7 @@
 				      <&pm6150_adc ADC5_USB_IN_V_16>;
 			io-channel-names = "usbin_i",
 					   "usbin_v";
+			#cooling-cells = <2>;
 			status = "disabled";
 		};
 

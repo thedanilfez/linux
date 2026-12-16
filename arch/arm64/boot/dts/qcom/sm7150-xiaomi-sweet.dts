@@ -81,8 +81,12 @@
 		device-chemistry = "lithium-ion-polymer";
 		voltage-min-design-microvolt = <3300000>;
 		voltage-max-design-microvolt = <4450000>;
+		over-voltage-threshold-microvolt = <4560000>;
 		constant-charge-voltage-max-microvolt = <4450000>;
+		constant-charge-current-max-microamp = <3000000>;
 		charge-full-design-microamp-hours = <5020000>;
+		alert-celsius = <10 48>;
+		operating-range-celsius = <0 60>;
 		/* K6 Sunwoda 5020 mAh SOC_OCV2 profile, verified on sweet.
 		 * Converted from the vendor profile: 100 uV and 0.01 percent.
 		 */
@@ -474,6 +478,7 @@
 
 &pm6150_charger {
 	monitored-battery = <&battery>;
+	power-supplies = <&pm6150_typec>;
 	status = "okay";
 };
 
@@ -481,6 +486,73 @@
 	monitored-battery = <&battery>;
 	power-supplies = <&pm6150_charger>;
 	status = "okay";
+};
+
+&pm6150_thermal {
+	polling-delay = <5000>;
+	polling-delay-passive = <1000>;
+
+	trips {
+		pm6150_chg_trip0: chg-trip0 {
+			temperature = <65000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+
+		pm6150_chg_trip1: chg-trip1 {
+			temperature = <75000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+
+		pm6150_chg_trip2: chg-trip2 {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&pm6150_chg_trip0>;
+			cooling-device = <&pm6150_charger 1 1>;
+		};
+
+		map1 {
+			trip = <&pm6150_chg_trip1>;
+			cooling-device = <&pm6150_charger 2 2>;
+		};
+
+		map2 {
+			trip = <&pm6150_chg_trip2>;
+			cooling-device = <&pm6150_charger 3 3>;
+		};
+
+		map3 {
+			trip = <&pm6150_trip0>;
+			cooling-device = <&pm6150_charger 4 4>;
+		};
+	};
+};
+
+&pm6150_trip0 {
+	hysteresis = <2000>;
+};
+
+&pm6150_typec {
+	connector {
+		power-role = "dual";
+		try-power-role = "sink";
+		op-sink-microwatt = <2500000>;
+
+		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP |
+				       PDO_FIXED_HIGHER_CAP)
+			     PDO_FIXED(9000, 2000, 0)
+			     PDO_PPS_APDO(3300, 11000, 3000)>;
+	};
 };
 
 &dispcc {
@@ -593,6 +665,20 @@
 		};
 	};
 
+	charger@51 {
+		compatible = "lionsemi,ln8000";
+		reg = <0x51>;
+
+		interrupts-extended = <&tlmm 55 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ln8000_int_default>;
+
+		monitored-battery = <&battery>;
+		lionsemi,vac-ovp-microvolt = <13000000>;
+		lionsemi,iin-ocp-microamp = <3750000>;
+	};
+
 	haptics@5a {
 		compatible = "awinic,aw8624";
 		reg = <0x5a>;
@@ -615,7 +701,6 @@
 		awinic,f0-trace-parameters = <9 5 1 15>;
 	};
 
-	/* lionsemi,ln8000 (charger) @ 51 */
 	/* ti,bq2597x (charger) @ 66 */
 };
 
@@ -797,6 +882,14 @@
 
 	amp_b_int_default: amp-b-int-default-state {
 		pins = "gpio56";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	ln8000_int_default: ln8000-int-default-state {
+		pins = "gpio55";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
