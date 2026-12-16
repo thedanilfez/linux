@@ -8,9 +8,12 @@
 #include <linux/clk.h>
 #include <linux/gpio/driver.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/seq_file.h>
 #include <linux/cleanup.h>
 
@@ -40,6 +43,9 @@ struct lpi_pinctrl {
 	/* Pins in gpio-reserved-ranges, possibly protected by the firmware */
 	DECLARE_BITMAP(reserved, MAX_NR_GPIO);
 	const struct lpi_pinctrl_variant_data *data;
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
+	bool offline;
 };
 
 static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
@@ -68,12 +74,21 @@ static void lpi_gpio_write_reg(struct lpi_pinctrl *state,
 	iowrite32(val, lpi_gpio_reg(state, pin, addr));
 }
 
+static int lpi_pinctrl_resume_and_get(struct lpi_pinctrl *pctrl)
+{
+	/* Avoid pm_clk_resume() voting on an offline DSP clock supplier. */
+	if (READ_ONCE(pctrl->offline))
+		return -EHOSTDOWN;
+
+	return pm_runtime_resume_and_get(pctrl->dev);
+}
+
 static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
 			 unsigned int addr, u32 *val)
 {
 	int ret;
 
-	ret = pm_runtime_resume_and_get(state->dev);
+	ret = lpi_pinctrl_resume_and_get(state);
 	if (ret < 0)
 		return ret;
 
@@ -134,7 +149,7 @@ static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 	if (WARN_ON(i == g->nfuncs))
 		return -EINVAL;
 
-	ret = pm_runtime_resume_and_get(pctrl->dev);
+	ret = lpi_pinctrl_resume_and_get(pctrl);
 	if (ret < 0)
 		return ret;
 
@@ -263,7 +278,7 @@ static int lpi_config_set_slew_rate(struct lpi_pinctrl *pctrl,
 	else
 		reg = pctrl->slew_base + LPI_SLEW_RATE_CTL_REG;
 
-	ret = pm_runtime_resume_and_get(pctrl->dev);
+	ret = lpi_pinctrl_resume_and_get(pctrl);
 	if (ret < 0)
 		return ret;
 
@@ -331,7 +346,7 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
 	 * As per Hardware Programming Guide, when configuring pin as output,
 	 * set the pin value before setting output-enable (OE).
 	 */
-	ret = pm_runtime_resume_and_get(pctrl->dev);
+	ret = lpi_pinctrl_resume_and_get(pctrl);
 	if (ret < 0)
 		return ret;
 
@@ -554,12 +569,89 @@ err_pinctrl:
 	return ret;
 }
 
+static int lpi_pinctrl_link_clock_suppliers(struct device *dev,
+					    bool *has_dsp_clks)
+{
+	struct of_phandle_args args;
+	struct platform_device *supplier;
+	struct device_link *link;
+	int i, ret;
+
+	for (i = 0; ; i++) {
+		ret = of_parse_phandle_with_args(dev->of_node, "clocks",
+						 "#clock-cells", i, &args);
+		if (ret == -ENOENT)
+			return 0;
+		if (ret)
+			return ret;
+
+		/* APR/GPR clock devices disappear on a DSP restart. */
+		if (!of_device_is_compatible(args.np, "qcom,q6afe-clocks") &&
+		    !of_device_is_compatible(args.np, "qcom,q6prm-lpass-clocks")) {
+			of_node_put(args.np);
+			continue;
+		}
+
+		*has_dsp_clks = true;
+		supplier = of_find_device_by_node(args.np);
+		of_node_put(args.np);
+		if (!supplier)
+			return -EPROBE_DEFER;
+		if (!device_is_bound(&supplier->dev)) {
+			put_device(&supplier->dev);
+			return -EPROBE_DEFER;
+		}
+
+		link = device_link_add(dev, &supplier->dev,
+				       DL_FLAG_AUTOPROBE_CONSUMER);
+		put_device(&supplier->dev);
+		if (!link)
+			return -EINVAL;
+	}
+}
+
+static int lpi_pinctrl_ssr_notify(struct notifier_block *nb,
+				  unsigned long event, void *data)
+{
+	struct lpi_pinctrl *pctrl = container_of(nb, struct lpi_pinctrl, ssr_nb);
+
+	if (event == QCOM_SSR_BEFORE_SHUTDOWN)
+		WRITE_ONCE(pctrl->offline, true);
+
+	return NOTIFY_OK;
+}
+
+static void lpi_pinctrl_ssr_unregister(void *data)
+{
+	struct lpi_pinctrl *pctrl = data;
+
+	qcom_unregister_ssr_notifier(pctrl->ssr_cookie, &pctrl->ssr_nb);
+}
+
+static int lpi_pinctrl_register_ssr(struct lpi_pinctrl *pctrl)
+{
+	if (!IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON))
+		return 0;
+
+	pctrl->ssr_nb.notifier_call = lpi_pinctrl_ssr_notify;
+	pctrl->ssr_cookie = qcom_register_ssr_notifier("lpass", &pctrl->ssr_nb);
+	if (IS_ERR(pctrl->ssr_cookie))
+		return PTR_ERR(pctrl->ssr_cookie);
+
+	return devm_add_action_or_reset(pctrl->dev, lpi_pinctrl_ssr_unregister, pctrl);
+}
+
 int lpi_pinctrl_probe(struct platform_device *pdev)
 {
 	const struct lpi_pinctrl_variant_data *data;
 	struct device *dev = &pdev->dev;
 	struct lpi_pinctrl *pctrl;
+	bool has_dsp_clks = false;
 	int ret;
+
+	ret = lpi_pinctrl_link_clock_suppliers(dev, &has_dsp_clks);
+	if (ret)
+		return ret;
 
 	pctrl = devm_kzalloc_obj(dev, *pctrl);
 	if (!pctrl)
@@ -576,6 +668,12 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 
 	pctrl->data = data;
 	pctrl->dev = &pdev->dev;
+
+	if (has_dsp_clks) {
+		ret = lpi_pinctrl_register_ssr(pctrl);
+		if (ret)
+			return ret;
+	}
 
 	ret = lpi_init_reserved_pins(pctrl);
 	if (ret)
@@ -603,6 +701,7 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
 	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_suspended(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;

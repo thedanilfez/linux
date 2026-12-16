@@ -1393,11 +1393,14 @@ static void fsgen_gate_disable(struct clk_hw *hw)
 	struct regmap *regmap = va->regmap;
 	int ret;
 
-	if (va->has_swr_master)
-		regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_VA_SWR_CLK_EN_MASK, 0x0);
+	if (!lpass_macro_ssr_lock(va->ssr)) {
+		if (va->has_swr_master)
+			regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
+					   CDC_VA_SWR_CLK_EN_MASK, 0x0);
 
-	va_macro_mclk_enable(va, false);
+		va_macro_mclk_enable(va, false);
+		lpass_macro_ssr_unlock(va->ssr);
+	}
 
 	ret = pm_runtime_put_autosuspend(va->dev);
 	if (ret < 0)
@@ -1407,11 +1410,15 @@ static void fsgen_gate_disable(struct clk_hw *hw)
 static int fsgen_gate_is_enabled(struct clk_hw *hw)
 {
 	struct va_macro *va = to_va_macro(hw);
-	int val;
+	int val = 0;
 
-	regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &val);
+	if (lpass_macro_is_ssr_down(va->ssr))
+		return 0;
 
-	return  !!(val & CDC_VA_FS_BROADCAST_EN);
+	if (regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &val))
+		return 0;
+
+	return !!(val & CDC_VA_FS_BROADCAST_EN);
 }
 
 static const struct clk_ops fsgen_gate_ops = {

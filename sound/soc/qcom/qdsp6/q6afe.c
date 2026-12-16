@@ -15,6 +15,8 @@
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
 #include <linux/delay.h>
+#include <linux/notifier.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/apr.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
@@ -397,6 +399,9 @@ struct q6afe {
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
+	bool offline;
 };
 
 struct afe_port_cmd_device_start {
@@ -1045,6 +1050,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 			afe->result = *res;
 			wake_up(&afe->wait);
 			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			break;
 		default:
 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
 			break;
@@ -1092,6 +1099,10 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	int ret;
 
 	mutex_lock(&afe->lock);
+	if (READ_ONCE(afe->offline)) {
+		ret = -EHOSTDOWN;
+		goto err;
+	}
 	if (port) {
 		wait = &port->wait;
 		result = &port->result;
@@ -1109,10 +1120,13 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		goto err;
 	}
 
-	ret = wait_event_timeout(*wait, result->opcode == rsp_opcode ||
+	ret = wait_event_timeout(*wait, READ_ONCE(afe->offline) ||
+				 result->opcode == rsp_opcode ||
 				 (result->opcode == pkt->hdr.opcode && result->status),
 				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
+	if (READ_ONCE(afe->offline)) {
+		ret = -EHOSTDOWN;
+	} else if (!ret) {
 		ret = -ETIMEDOUT;
 	} else if (result->status > 0) {
 		dev_err(afe->dev, "DSP returned error[%x]\n",
@@ -1166,7 +1180,7 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pdata->param_size = psize;
 
 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM);
-	if (ret)
+	if (ret && ret != -EHOSTDOWN)
 		dev_err(afe->dev, "AFE set params failed %d\n", ret);
 
 	return ret;
@@ -1257,6 +1271,10 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 {
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
 	struct afe_clk_set cset = {0,};
+	int ret;
+
+	if (!freq && READ_ONCE(afe->offline))
+		return 0;
 
 	cset.clk_set_minor_version = AFE_API_VERSION_CLOCK_SET;
 	cset.clk_id = clk_id;
@@ -1265,9 +1283,10 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 	cset.clk_root = clk_root;
 	cset.enable = !!freq;
 
-	return q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
-			       AFE_MODULE_CLOCK_SET, sizeof(cset),
-			       AFE_CLK_TOKEN);
+	ret = q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
+			      AFE_MODULE_CLOCK_SET, sizeof(cset),
+			      AFE_CLK_TOKEN);
+	return (ret == -EHOSTDOWN && !freq) ? 0 : ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_set_lpass_clock);
 
@@ -1279,6 +1298,9 @@ int q6afe_port_set_sysclk(struct q6afe_port *port, int clk_id,
 	struct afe_clk_set cset = {0,};
 	struct afe_digital_clk_cfg dcfg = {0,};
 	int ret;
+
+	if (!freq && READ_ONCE(port->afe->offline))
+		return 0;
 
 	switch (clk_id) {
 	case LPAIF_DIG_CLK:
@@ -1321,7 +1343,7 @@ int q6afe_port_set_sysclk(struct q6afe_port *port, int clk_id,
 		break;
 	}
 
-	return ret;
+	return (ret == -EHOSTDOWN && !freq) ? 0 : ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_port_set_sysclk);
 
@@ -1347,6 +1369,9 @@ int q6afe_port_stop(struct q6afe_port *port)
 		return -EINVAL;
 	}
 
+	if (READ_ONCE(afe->offline))
+		return 0;
+
 	pkt_size = APR_HDR_SIZE + sizeof(*stop);
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -1367,6 +1392,8 @@ int q6afe_port_stop(struct q6afe_port *port)
 	stop->reserved = 0;
 
 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
+	if (ret == -EHOSTDOWN)
+		return 0;
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -1912,6 +1939,9 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	int ret = 0;
 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 
+	if (READ_ONCE(afe->offline))
+		return 0;
+
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
@@ -1968,19 +1998,61 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
-	if (ret)
-		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
-	else
+	if (ret) {
+		if (ret != -EHOSTDOWN)
+			dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+	} else {
 		*client_handle = afe->vote_result;
+	}
 
 	return ret;
 }
 EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
 
+static int q6afe_ssr_notify(struct notifier_block *nb,
+			    unsigned long event, void *data)
+{
+	struct q6afe *afe = container_of(nb, struct q6afe, ssr_nb);
+	struct q6afe_port *port;
+
+	if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
+		/* Abort in-flight and new APR waits before the DSP powers down. */
+		WRITE_ONCE(afe->offline, true);
+		wake_up_all(&afe->wait);
+		scoped_guard(spinlock_irqsave, &afe->port_list_lock) {
+			list_for_each_entry(port, &afe->port_list, node)
+				wake_up_all(&port->wait);
+		}
+	}
+
+	return NOTIFY_OK;
+}
+
+static void q6afe_ssr_unregister(void *data)
+{
+	struct q6afe *afe = data;
+
+	qcom_unregister_ssr_notifier(afe->ssr_cookie, &afe->ssr_nb);
+}
+
+static int q6afe_register_ssr(struct q6afe *afe)
+{
+	if (!IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON))
+		return 0;
+
+	afe->ssr_nb.notifier_call = q6afe_ssr_notify;
+	afe->ssr_cookie = qcom_register_ssr_notifier("lpass", &afe->ssr_nb);
+	if (IS_ERR(afe->ssr_cookie))
+		return PTR_ERR(afe->ssr_cookie);
+
+	return devm_add_action_or_reset(afe->dev, q6afe_ssr_unregister, afe);
+}
+
 static int q6afe_probe(struct apr_device *adev)
 {
 	struct q6afe *afe;
 	struct device *dev = &adev->dev;
+	int ret;
 
 	if (!q6core_is_adsp_ready())
 		return -EPROBE_DEFER;
@@ -1998,6 +2070,10 @@ static int q6afe_probe(struct apr_device *adev)
 	spin_lock_init(&afe->port_list_lock);
 
 	dev_set_drvdata(dev, afe);
+
+	ret = q6afe_register_ssr(afe);
+	if (ret)
+		return ret;
 
 	return devm_of_platform_populate(dev);
 }

@@ -6,7 +6,9 @@
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/atomic.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/device.h>
 #include <linux/of_platform.h>
@@ -259,6 +261,9 @@ struct q6asm {
 	wait_queue_head_t mem_wait;
 	spinlock_t slock;
 	struct audio_client *session[MAX_SESSIONS + 1];
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
+	bool offline;
 };
 
 struct audio_client {
@@ -298,6 +303,10 @@ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
 	int rc;
 
 	mutex_lock(&ac->cmd_lock);
+	if (READ_ONCE(a->offline)) {
+		rc = -EHOSTDOWN;
+		goto err;
+	}
 	ac->result.opcode = 0;
 	ac->result.status = 0;
 	rc = apr_send_pkt(a->adev, pkt);
@@ -306,15 +315,19 @@ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
 
 	if (rsp_opcode)
 		rc = wait_event_timeout(a->mem_wait,
+					READ_ONCE(a->offline) ||
 					(ac->result.opcode == hdr->opcode) ||
 					(ac->result.opcode == rsp_opcode),
 					5 * HZ);
 	else
 		rc = wait_event_timeout(a->mem_wait,
+					READ_ONCE(a->offline) ||
 					(ac->result.opcode == hdr->opcode),
 					5 * HZ);
 
-	if (!rc) {
+	if (READ_ONCE(a->offline)) {
+		rc = -EHOSTDOWN;
+	} else if (!rc) {
 		dev_err(a->dev, "CMD %x timeout\n", hdr->opcode);
 		rc = -ETIMEDOUT;
 	} else if (ac->result.status > 0) {
@@ -403,7 +416,10 @@ int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
 	cnt = port->num_periods - 1;
 	if (cnt >= 0) {
 		rc = __q6asm_memory_unmap(ac, port->buf[dir].phys, dir);
-		if (rc < 0) {
+		if (rc == -EHOSTDOWN) {
+			ac->port[dir].mem_map_handle = 0;
+			rc = 0;
+		} else if (rc < 0) {
 			dev_err(ac->dev, "%s: Memory_unmap_regions failed %d\n",
 				__func__, rc);
 			goto err;
@@ -879,10 +895,15 @@ EXPORT_SYMBOL_GPL(q6asm_audio_client_alloc);
 
 static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 {
+	struct q6asm *a = ac->q6asm;
 	struct apr_hdr *hdr = &pkt->hdr;
 	int rc;
 
 	mutex_lock(&ac->cmd_lock);
+	if (READ_ONCE(a->offline)) {
+		rc = -EHOSTDOWN;
+		goto err;
+	}
 	ac->result.opcode = 0;
 	ac->result.status = 0;
 
@@ -891,7 +912,12 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 		goto err;
 
 	rc = wait_event_timeout(ac->cmd_wait,
+				READ_ONCE(a->offline) ||
 				(ac->result.opcode == hdr->opcode), 5 * HZ);
+	if (READ_ONCE(a->offline)) {
+		rc = -EHOSTDOWN;
+		goto err;
+	}
 	if (!rc) {
 		dev_err(ac->dev, "CMD %x timeout\n", hdr->opcode);
 		rc =  -ETIMEDOUT;
@@ -1603,11 +1629,16 @@ static int __q6asm_cmd(struct audio_client *ac, uint32_t stream_id, int cmd,
 		return -EINVAL;
 	}
 
+	if (READ_ONCE(ac->q6asm->offline))
+		return 0;
+
 	if (wait)
 		rc = q6asm_ac_send_cmd_sync(ac, &pkt);
 	else
 		return apr_send_pkt(ac->adev, &pkt);
 
+	if (rc == -EHOSTDOWN)
+		return 0;
 	if (rc < 0)
 		return rc;
 
@@ -1647,10 +1678,53 @@ int q6asm_cmd_nowait(struct audio_client *ac, uint32_t stream_id, int cmd)
 }
 EXPORT_SYMBOL_GPL(q6asm_cmd_nowait);
 
+static int q6asm_ssr_notify(struct notifier_block *nb,
+			    unsigned long event, void *data)
+{
+	struct q6asm *a = container_of(nb, struct q6asm, ssr_nb);
+	unsigned long flags;
+	int i;
+
+	if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
+		/* Abort in-flight and new APR waits before the DSP powers down. */
+		WRITE_ONCE(a->offline, true);
+		wake_up_all(&a->mem_wait);
+		spin_lock_irqsave(&a->slock, flags);
+		for (i = 1; i <= MAX_SESSIONS; i++) {
+			if (a->session[i])
+				wake_up_all(&a->session[i]->cmd_wait);
+		}
+		spin_unlock_irqrestore(&a->slock, flags);
+	}
+
+	return NOTIFY_OK;
+}
+
+static void q6asm_ssr_unregister(void *data)
+{
+	struct q6asm *a = data;
+
+	qcom_unregister_ssr_notifier(a->ssr_cookie, &a->ssr_nb);
+}
+
+static int q6asm_register_ssr(struct q6asm *a)
+{
+	if (!IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON))
+		return 0;
+
+	a->ssr_nb.notifier_call = q6asm_ssr_notify;
+	a->ssr_cookie = qcom_register_ssr_notifier("lpass", &a->ssr_nb);
+	if (IS_ERR(a->ssr_cookie))
+		return PTR_ERR(a->ssr_cookie);
+
+	return devm_add_action_or_reset(a->dev, q6asm_ssr_unregister, a);
+}
+
 static int q6asm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6asm *q6asm;
+	int ret;
 
 	q6asm = devm_kzalloc_obj(dev, *q6asm);
 	if (!q6asm)
@@ -1663,6 +1737,10 @@ static int q6asm_probe(struct apr_device *adev)
 	init_waitqueue_head(&q6asm->mem_wait);
 	spin_lock_init(&q6asm->slock);
 	dev_set_drvdata(dev, q6asm);
+
+	ret = q6asm_register_ssr(q6asm);
+	if (ret)
+		return ret;
 
 	return devm_of_platform_populate(dev);
 }

@@ -7,9 +7,11 @@
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
@@ -63,6 +65,9 @@ struct q6adm {
 	struct aprv2_ibasic_rsp_result_t result;
 	struct mutex lock;
 	wait_queue_head_t matrix_map_wait;
+	struct notifier_block ssr_nb;
+	void *ssr_cookie;
+	bool offline;
 };
 
 struct q6adm_cmd_device_open_v5 {
@@ -117,27 +122,34 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 	int ret;
 
 	mutex_lock(&adm->lock);
+	if (READ_ONCE(adm->offline)) {
+		ret = -EHOSTDOWN;
+		goto err;
+	}
 	copp->result.opcode = 0;
 	copp->result.status = 0;
 	ret = apr_send_pkt(adm->apr, pkt);
 	if (ret < 0) {
-		dev_err(dev, "Failed to send APR packet\n");
-		ret = -EINVAL;
+		dev_err(dev, "Failed to send APR packet (%d)\n", ret);
 		goto err;
 	}
 
 	/* Wait for the callback with copp id */
 	if (rsp_opcode)
 		ret = wait_event_timeout(copp->wait,
+					 READ_ONCE(adm->offline) ||
 					 (copp->result.opcode == opcode) ||
 					 (copp->result.opcode == rsp_opcode),
 					 msecs_to_jiffies(TIMEOUT_MS));
 	else
 		ret = wait_event_timeout(copp->wait,
+					 READ_ONCE(adm->offline) ||
 					 (copp->result.opcode == opcode),
 					 msecs_to_jiffies(TIMEOUT_MS));
 
-	if (!ret) {
+	if (READ_ONCE(adm->offline)) {
+		ret = -EHOSTDOWN;
+	} else if (!ret) {
 		dev_err(dev, "ADM copp cmd timedout\n");
 		ret = -ETIMEDOUT;
 	} else if (copp->result.status > 0) {
@@ -155,6 +167,9 @@ static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp,
 			      int port_id, int copp_idx)
 {
 	struct apr_pkt close;
+
+	if (READ_ONCE(adm->offline))
+		return 0;
 
 	close.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 					APR_HDR_LEN(APR_HDR_SIZE),
@@ -176,7 +191,7 @@ static void q6adm_free_copp(struct kref *ref)
 	int ret;
 
 	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
-	if (ret < 0)
+	if (ret < 0 && ret != -EHOSTDOWN)
 		dev_err(adm->dev, "Failed to close copp %d\n", ret);
 
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
@@ -519,6 +534,10 @@ int q6adm_matrix_map(struct device *dev, int path,
 	}
 
 	mutex_lock(&adm->lock);
+	if (READ_ONCE(adm->offline)) {
+		ret = -EHOSTDOWN;
+		goto fail_cmd;
+	}
 	adm->result.status = 0;
 	adm->result.opcode = 0;
 
@@ -529,8 +548,13 @@ int q6adm_matrix_map(struct device *dev, int path,
 		goto fail_cmd;
 	}
 	ret = wait_event_timeout(adm->matrix_map_wait,
+				 READ_ONCE(adm->offline) ||
 				 adm->result.opcode == pkt->hdr.opcode,
 				 msecs_to_jiffies(TIMEOUT_MS));
+	if (READ_ONCE(adm->offline)) {
+		ret = -EHOSTDOWN;
+		goto fail_cmd;
+	}
 	if (!ret) {
 		dev_err(dev, "routing for stream %d failed\n",
 		       payload_map.session_id);
@@ -565,10 +589,51 @@ int q6adm_close(struct device *dev, struct q6copp *copp)
 }
 EXPORT_SYMBOL_GPL(q6adm_close);
 
+static int q6adm_ssr_notify(struct notifier_block *nb,
+			    unsigned long event, void *data)
+{
+	struct q6adm *adm = container_of(nb, struct q6adm, ssr_nb);
+	struct q6copp *copp;
+	unsigned long flags;
+
+	if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
+		/* Abort in-flight and new APR waits before the DSP powers down. */
+		WRITE_ONCE(adm->offline, true);
+		wake_up_all(&adm->matrix_map_wait);
+		spin_lock_irqsave(&adm->copps_list_lock, flags);
+		list_for_each_entry(copp, &adm->copps_list, node)
+			wake_up_all(&copp->wait);
+		spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+	}
+
+	return NOTIFY_OK;
+}
+
+static void q6adm_ssr_unregister(void *data)
+{
+	struct q6adm *adm = data;
+
+	qcom_unregister_ssr_notifier(adm->ssr_cookie, &adm->ssr_nb);
+}
+
+static int q6adm_register_ssr(struct q6adm *adm)
+{
+	if (!IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON))
+		return 0;
+
+	adm->ssr_nb.notifier_call = q6adm_ssr_notify;
+	adm->ssr_cookie = qcom_register_ssr_notifier("lpass", &adm->ssr_nb);
+	if (IS_ERR(adm->ssr_cookie))
+		return PTR_ERR(adm->ssr_cookie);
+
+	return devm_add_action_or_reset(adm->dev, q6adm_ssr_unregister, adm);
+}
+
 static int q6adm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6adm *adm;
+	int ret;
 
 	adm = devm_kzalloc_obj(dev, *adm);
 	if (!adm)
@@ -583,6 +648,10 @@ static int q6adm_probe(struct apr_device *adev)
 
 	INIT_LIST_HEAD(&adm->copps_list);
 	spin_lock_init(&adm->copps_list_lock);
+
+	ret = q6adm_register_ssr(adm);
+	if (ret)
+		return ret;
 
 	return devm_of_platform_populate(dev);
 }
