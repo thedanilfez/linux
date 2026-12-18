@@ -37,8 +37,7 @@ properties:
     maxItems: 20
 
   memory-region:
-    minItems: 1
-    maxItems: 2
+    maxItems: 1
 
   power-domains:
     minItems: 1
