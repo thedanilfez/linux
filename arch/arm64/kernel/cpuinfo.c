@@ -17,6 +17,7 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -32,6 +33,7 @@
  */
 DEFINE_PER_CPU(struct cpuinfo_arm64, cpu_data);
 static struct cpuinfo_arm64 boot_cpu_data;
+static const char *cpu_model_name;
 
 static inline const char *icache_policy_str(int l1ip)
 {
@@ -236,6 +238,8 @@ static int c_show(struct seq_file *m, void *v)
 	if (compat)
 		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
 			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
+	else if (cpu_model_name)
+		seq_printf(m, "model name\t: %s\n", cpu_model_name);
 
 	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 		   loops_per_jiffy / (500000UL/HZ),
@@ -537,7 +541,17 @@ void cpuinfo_store_cpu(void)
 void __init cpuinfo_store_boot_cpu(void)
 {
 	struct cpuinfo_arm64 *info = &per_cpu(cpu_data, 0);
+	struct device_node *cpus;
+	const char *model;
+
 	__cpuinfo_store_cpu(info);
+
+	cpus = of_find_node_by_path("/cpus");
+	if (cpus) {
+		if (!of_property_read_string(cpus, "model-name", &model) && *model)
+			cpu_model_name = model;
+		of_node_put(cpus);
+	}
 
 	boot_cpu_data = *info;
 	init_cpu_features(&boot_cpu_data);
