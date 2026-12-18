@@ -769,10 +769,6 @@
 			no-map;
 		};
 
-		venus_iova: venus-iova {
-			iommu-addresses = <&venus 0x0 0x0 0x0 0x25800000>;
-		};
-
 		venus_mem: venus@93400000 {
 			reg = <0x0 0x93400000 0x0 0x500000>;
 			no-map;
@@ -3636,7 +3632,7 @@
 
 			operating-points-v2 = <&venus_opp_table>;
 
-			memory-region = <&venus_mem>, <&venus_iova>;
+			memory-region = <&venus_mem>;
 
 			iommus = <&apps_smmu 0x1080 0x60>;
 
