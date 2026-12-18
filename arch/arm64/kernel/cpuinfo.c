@@ -17,6 +17,7 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -31,6 +32,7 @@
  * values depending on configuration at or after reset.
  */
 DEFINE_PER_CPU(struct cpuinfo_arm64, cpu_data);
+static const char *cpu_model_name;
 unsigned long __icache_flags;
 
 static const char *const hwcap_str[] = {
@@ -222,6 +224,8 @@ static int c_show(struct seq_file *m, void *v)
 	if (compat)
 		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
 			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
+	else if (cpu_model_name)
+		seq_printf(m, "model name\t: %s\n", cpu_model_name);
 
 	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 		   loops_per_jiffy / (500000UL/HZ),
@@ -511,4 +515,16 @@ void cpuinfo_store_cpu(void)
 {
 	struct cpuinfo_arm64 *info = this_cpu_ptr(&cpu_data);
 	__cpuinfo_store_cpu(info);
+
+	if (!smp_processor_id()) {
+		struct device_node *cpus;
+		const char *model;
+
+		cpus = of_find_node_by_path("/cpus");
+		if (cpus) {
+			if (!of_property_read_string(cpus, "model-name", &model) && *model)
+				cpu_model_name = model;
+			of_node_put(cpus);
+		}
+	}
 }
