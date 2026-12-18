@@ -286,6 +286,8 @@ static int hfi_platform_parser(struct venus_core *core, struct venus_inst *inst)
 
 	core->enc_codecs = enc_codecs;
 	core->dec_codecs = dec_codecs;
+	if (core->res->dec_codec_blacklist)
+		core->dec_codecs &= ~core->res->dec_codec_blacklist;
 	core->codecs_count = count;
 	core->max_sessions_supported = MAX_SESSIONS;
 	memset(core->caps, 0, sizeof(*caps) * MAX_CODEC_NUM);

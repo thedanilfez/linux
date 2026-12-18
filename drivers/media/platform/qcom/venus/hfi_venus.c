@@ -480,6 +480,10 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
+	} else if (IS_IRIS1(hdev->core)) {
+		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
+		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK |
+			      WRAPPER_INTR_MASK_A2HCPU_MASK);
 	} else {
 		mask_val = WRAPPER_INTR_MASK_A2HVCODEC_MASK;
 	}
@@ -550,7 +554,7 @@ static int venus_run(struct venus_hfi_device *hdev)
 	writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_SCIACMDARG2);
 	writel(0x01, cpu_cs_base + CPU_CS_SCIACMDARG1);
 	if (IS_V5(hdev->core)) {
-		/* Downstream initializes these even without DSP sessions. */
+		/* Point DSP queue registers at the main table when CVP is unused. */
 		writel(hdev->ifaceq_table.da, cpu_cs_base + DSP_QTBL_ADDR);
 		writel(hdev->ifaceq_table.da, cpu_cs_base + DSP_UC_REGION_ADDR);
 		writel(SHARED_QSIZE, cpu_cs_base + DSP_UC_REGION_SIZE);

@@ -675,6 +675,10 @@ static int venc_set_properties(struct venus_inst *inst)
 	u32 profile, level;
 	int ret;
 
+	ret = venus_helper_set_work_route(inst);
+	if (ret)
+		return ret;
+
 	ret = venus_helper_set_work_mode(inst);
 	if (ret)
 		return ret;
@@ -886,7 +890,6 @@ static int venc_set_properties(struct venus_inst *inst)
 			return ret;
 	}
 
-	ptype = HFI_PROPERTY_PARAM_VENC_SESSION_QP;
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC) {
 		quant.qp_i = ctr->hevc_i_qp;
 		quant.qp_p = ctr->hevc_p_qp;
@@ -897,9 +900,29 @@ static int venc_set_properties(struct venus_inst *inst)
 		quant.qp_b = ctr->h264_b_qp;
 	}
 	quant.layer_id = 0;
-	ret = hfi_session_set_property(inst, ptype, &quant);
-	if (ret)
-		return ret;
+
+	if (IS_V5(inst->core)) {
+		if (!ctr->rc_enable &&
+		    (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_H264 ||
+		     inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC)) {
+			struct hfi_quantization_v2 quant_v2 = {
+				.qp_packed = quant.qp_i | (quant.qp_p << 8) |
+					     (quant.qp_b << 16),
+				.layer_id = 0xff,
+				.enable = 0x7,
+			};
+
+			ptype = HFI_PROPERTY_CONFIG_VENC_FRAME_QP_V2;
+			ret = hfi_session_set_property(inst, ptype, &quant_v2);
+			if (ret)
+				return ret;
+		}
+	} else {
+		ptype = HFI_PROPERTY_PARAM_VENC_SESSION_QP;
+		ret = hfi_session_set_property(inst, ptype, &quant);
+		if (ret)
+			return ret;
+	}
 
 	if (IS_V4(inst->core) ||
 	    inst->core->res->hfi_version == HFI_VERSION_6XX) {

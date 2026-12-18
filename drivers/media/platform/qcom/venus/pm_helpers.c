@@ -1246,7 +1246,8 @@ static int core_power_v4(struct venus_core *core, int on)
 			ret = iris1_power_on(core);
 			if (ret) {
 				core_clks_disable(core);
-				pm_runtime_put_sync(pmctrl);
+				if (pmctrl)
+					pm_runtime_put_sync(pmctrl);
 			}
 		}
 	} else {

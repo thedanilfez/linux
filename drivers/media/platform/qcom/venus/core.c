@@ -1080,8 +1080,8 @@ static const struct freq_tbl sm7150_freq_table[] = {
 };
 
 static const struct reg_val sm7150_reg_preset[] = {
-	{ 0xe2000, 0 },	/* WRAPPER_CPU_CLOCK_CONFIG */
 	{ 0xe2010, 0 },	/* WRAPPER_CPU_CGC_DIS */
+	{ 0xe2000, 0 },	/* WRAPPER_CPU_CLOCK_CONFIG */
 };
 
 static const struct bw_tbl sm7150_bw_table_enc[] = {
@@ -1120,6 +1120,8 @@ static const struct venus_resources sm7150_res = {
 	.hfi_version = HFI_VERSION_5XX,
 	.vpu_version = VPU_VERSION_IRIS1,
 	.num_vpp_pipes = 1,
+	/* Firmware rejects OPB for MPEG-2 decode, while DPB is UBWC-only. */
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_MPEG2,
 	.vmem_id = VIDC_RESOURCE_NONE,
 	.dma_mask = 0xe0000000 - 1,
 	.cp_start = 0,

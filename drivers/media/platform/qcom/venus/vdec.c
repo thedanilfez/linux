@@ -727,19 +727,6 @@ static int vdec_set_properties(struct venus_inst *inst)
 	return 0;
 }
 
-static int vdec_set_work_route(struct venus_inst *inst)
-{
-	u32 ptype = HFI_PROPERTY_PARAM_WORK_ROUTE;
-	struct hfi_video_work_route wr;
-
-	if (!(IS_IRIS2(inst->core) || IS_IRIS2_1(inst->core)))
-		return 0;
-
-	wr.video_work_route = inst->core->res->num_vpp_pipes;
-
-	return hfi_session_set_property(inst, ptype, &wr);
-}
-
 #define is_ubwc_fmt(fmt) (!!((fmt) & HFI_COLOR_FORMAT_UBWC_BASE))
 #define is_10bit_ubwc_fmt(fmt) (!!((fmt) & HFI_COLOR_FORMAT_10_BIT_BASE & \
 				 HFI_COLOR_FORMAT_UBWC_BASE))
@@ -1058,6 +1045,12 @@ static int vdec_start_capture(struct venus_inst *inst)
 		return 0;
 
 reconfigure:
+	if (IS_IRIS1(inst->core)) {
+		ret = venus_helper_set_work_route(inst);
+		if (ret)
+			return ret;
+	}
+
 	ret = vdec_output_conf(inst);
 	if (ret)
 		return ret;
@@ -1150,7 +1143,7 @@ static int vdec_start_output(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ret = vdec_set_work_route(inst);
+	ret = venus_helper_set_work_route(inst);
 	if (ret)
 		return ret;
 

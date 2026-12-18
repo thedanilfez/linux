@@ -22,6 +22,7 @@
 
 #define NUM_MBS_720P	(((ALIGN(1280, 16)) >> 4) * ((ALIGN(736, 16)) >> 4))
 #define NUM_MBS_4K	(((ALIGN(4096, 16)) >> 4) * ((ALIGN(2304, 16)) >> 4))
+#define CBR_MB_LIMIT	(((ALIGN(1280, 16)) >> 4) * ((ALIGN(720, 16)) >> 4) * 30)
 
 enum dpb_buf_owner {
 	DRIVER,
@@ -1185,13 +1186,17 @@ static u32 venus_helper_get_work_mode(struct venus_inst *inst)
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
 		num_mbs = (ALIGN(inst->height, 16) * ALIGN(inst->width, 16)) / 256;
 		if (inst->hfi_codec == HFI_VIDEO_CODEC_MPEG2 ||
-		    inst->pic_struct != HFI_INTERLACE_FRAME_PROGRESSIVE ||
-		    num_mbs <= NUM_MBS_720P)
+		    inst->pic_struct != HFI_INTERLACE_FRAME_PROGRESSIVE)
+			mode = VIDC_WORK_MODE_1;
+		else if (IS_IRIS1(inst->core) &&
+			 (u64)inst->width * inst->height <= 1280 * 720)
+			mode = VIDC_WORK_MODE_1;
+		else if (!IS_IRIS1(inst->core) && num_mbs <= NUM_MBS_720P)
 			mode = VIDC_WORK_MODE_1;
 	} else {
 		num_mbs = (ALIGN(inst->out_height, 16) * ALIGN(inst->out_width, 16)) / 256;
 		if (inst->hfi_codec == HFI_VIDEO_CODEC_VP8 &&
-		    num_mbs <= NUM_MBS_4K)
+		    (IS_IRIS1(inst->core) || num_mbs <= NUM_MBS_4K))
 			mode = VIDC_WORK_MODE_1;
 	}
 
@@ -1200,18 +1205,84 @@ static u32 venus_helper_get_work_mode(struct venus_inst *inst)
 
 int venus_helper_set_work_mode(struct venus_inst *inst)
 {
-	const u32 ptype = HFI_PROPERTY_PARAM_WORK_MODE;
 	struct hfi_video_work_mode wm;
 	u32 mode;
+	int ret;
 
 	if (!IS_V4(inst->core) && !IS_V6(inst->core))
 		return 0;
 
 	mode = venus_helper_get_work_mode(inst);
 	wm.video_work_mode = mode;
-	return hfi_session_set_property(inst, ptype, &wm);
+	ret = hfi_session_set_property(inst, HFI_PROPERTY_PARAM_WORK_MODE, &wm);
+	if (ret)
+		return ret;
+
+	if (IS_IRIS1(inst->core) && inst->session_type == VIDC_SESSION_TYPE_ENC &&
+	    mode == VIDC_WORK_MODE_1) {
+		struct hfi_enable en = { .enable = 1 };
+
+		ret = hfi_session_set_property(inst,
+					       HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE,
+					       &en);
+	}
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(venus_helper_set_work_mode);
+
+/* Work-route rules match downstream IRIS1 configuration. */
+static u32 venus_helper_get_work_route_iris1(struct venus_inst *inst)
+{
+	if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		if (inst->hfi_codec == HFI_VIDEO_CODEC_MPEG2)
+			return 1;
+		if (inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+		    inst->pic_struct != HFI_INTERLACE_FRAME_PROGRESSIVE)
+			return 1;
+		return 2;
+	}
+
+	if (inst->session_type == VIDC_SESSION_TYPE_ENC) {
+		const struct venc_controls *ctr = &inst->controls.enc;
+		u64 mbps;
+
+		if (inst->hfi_codec == HFI_VIDEO_CODEC_VP8)
+			return 1;
+		if (ctr->rc_enable &&
+		    ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
+			return 2;
+
+		mbps = (u64)DIV_ROUND_UP(inst->width, 16) *
+		       DIV_ROUND_UP(inst->height, 16) * inst->fps;
+		if (ctr->multi_slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES ||
+		    (ctr->rc_enable &&
+		     ctr->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
+		     mbps <= CBR_MB_LIMIT))
+			return 1;
+	}
+
+	return 2;
+}
+
+int venus_helper_set_work_route(struct venus_inst *inst)
+{
+	struct venus_core *core = inst->core;
+	struct hfi_video_work_route wr;
+
+	if (IS_IRIS1(core)) {
+		wr.video_work_route = venus_helper_get_work_route_iris1(inst);
+	} else if (IS_IRIS2(core) || IS_IRIS2_1(core)) {
+		if (inst->session_type != VIDC_SESSION_TYPE_DEC)
+			return 0;
+		wr.video_work_route = core->res->num_vpp_pipes;
+	} else {
+		return 0;
+	}
+
+	return hfi_session_set_property(inst, HFI_PROPERTY_PARAM_WORK_ROUTE, &wr);
+}
+EXPORT_SYMBOL_GPL(venus_helper_set_work_route);
 
 int venus_helper_set_format_constraints(struct venus_inst *inst)
 {

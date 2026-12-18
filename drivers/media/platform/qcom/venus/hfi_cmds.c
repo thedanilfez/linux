@@ -1271,6 +1271,7 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		if (min_qp > 0xff || max_qp > 0xff)
 			return -ERANGE;
 
+		memset(range, 0, sizeof(*range));
 		range->min_qp.layer_id = 0xFF;
 		range->max_qp.layer_id = 0xFF;
 		range->min_qp.qp_packed = (min_qp & 0xFF) | ((min_qp & 0xFF) << 8) |
@@ -1291,6 +1292,66 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 		return -ENOTSUPP;
 	default:
 		return pkt_session_set_property_3xx(pkt, cookie, ptype, pdata);
+	}
+
+	return 0;
+}
+
+static int
+pkt_session_set_property_5xx(struct hfi_session_set_property_pkt *pkt,
+			     void *cookie, u32 ptype, void *pdata)
+{
+	void *prop_data;
+
+	if (!pkt || !cookie || !pdata)
+		return -EINVAL;
+
+	prop_data = &pkt->data[1];
+
+	pkt->shdr.hdr.size = sizeof(*pkt);
+	pkt->shdr.hdr.pkt_type = HFI_CMD_SESSION_SET_PROPERTY;
+	pkt->shdr.session_id = hash32_ptr(cookie);
+	pkt->num_properties = 1;
+	pkt->data[0] = ptype;
+
+	switch (ptype) {
+	case HFI_PROPERTY_PARAM_WORK_ROUTE: {
+		struct hfi_video_work_route *in = pdata, *wr = prop_data;
+
+		wr->video_work_route = in->video_work_route;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*wr);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_VENC_LOW_LATENCY_MODE: {
+		struct hfi_enable *in = pdata, *en = prop_data;
+
+		en->enable = in->enable;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*en);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_FRAME_QP_V2: {
+		struct hfi_quantization_v2 *in = pdata, *quant = prop_data;
+
+		memset(quant, 0, sizeof(*quant));
+		quant->qp_packed = in->qp_packed;
+		quant->layer_id = in->layer_id;
+		quant->enable = in->enable;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*quant);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_HEIC_FRAME_QUALITY: {
+		struct hfi_heic_frame_quality *in = pdata, *cq = prop_data;
+
+		memset(cq, 0, sizeof(*cq));
+		cq->frame_quality = in->frame_quality;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cq);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES:
+		/* Not implemented on HFI 5XX; B-frames use INTRA_PERIOD. */
+		return -ENOTSUPP;
+	default:
+		return pkt_session_set_property_4xx(pkt, cookie, ptype, pdata);
 	}
 
 	return 0;
@@ -1366,8 +1427,11 @@ int pkt_session_set_property(struct hfi_session_set_property_pkt *pkt,
 	if (hfi_ver == HFI_VERSION_3XX)
 		return pkt_session_set_property_3xx(pkt, cookie, ptype, pdata);
 
-	if (hfi_ver == HFI_VERSION_4XX || hfi_ver == HFI_VERSION_5XX)
+	if (hfi_ver == HFI_VERSION_4XX)
 		return pkt_session_set_property_4xx(pkt, cookie, ptype, pdata);
+
+	if (hfi_ver == HFI_VERSION_5XX)
+		return pkt_session_set_property_5xx(pkt, cookie, ptype, pdata);
 
 	return pkt_session_set_property_6xx(pkt, cookie, ptype, pdata);
 }
