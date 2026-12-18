@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: Qualcomm SM7150 Venus video encode and decode accelerator
 
 maintainers:
-  - Miroslav Mráz <mraz.miro@seznam.cz>
+  - thedanilfez <thedanilfezlol@gmail.com>
 
 description: |
   The Venus IP is a video encode and decode accelerator present
@@ -47,9 +47,7 @@ properties:
     maxItems: 1
 
   memory-region:
-    items:
-      - description: Firmware region
-      - description: Content protection IOVA reservation
+    maxItems: 1
 
   interconnects:
     maxItems: 2
@@ -136,7 +134,7 @@ examples:
                       "vcodec0_core", "vcodec0_bus",
                       "cvp_core", "cvp_bus";
         iommus = <&apps_smmu 0x1080 0x60>;
-        memory-region = <&venus_mem>, <&venus_iova>;
+        memory-region = <&venus_mem>;
         operating-points-v2 = <&venus_opp_table>;
 
         secure-nonpixel {
