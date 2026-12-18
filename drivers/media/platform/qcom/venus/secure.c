@@ -164,13 +164,13 @@ struct venus_secure_buffer *venus_secure_alloc(struct venus_core *core,
 		goto free_buf;
 	}
 
-	/* Flush the initial contents before removing HLOS access. */
-	dma = dma_map_single(core->dev, buf->pages, buf->size, DMA_TO_DEVICE);
+	/* Clean and invalidate cached lines before removing HLOS access. */
+	dma = dma_map_single(core->dev, buf->pages, buf->size, DMA_BIDIRECTIONAL);
 	if (dma_mapping_error(core->dev, dma)) {
 		ret = -EIO;
 		goto free_pages;
 	}
-	dma_unmap_single(core->dev, dma, buf->size, DMA_TO_DEVICE);
+	dma_unmap_single(core->dev, dma, buf->size, DMA_BIDIRECTIONAL);
 
 	mutex_lock(&secure->lock);
 	buf->owners = BIT_ULL(QCOM_SCM_VMID_HLOS);
@@ -182,6 +182,7 @@ struct venus_secure_buffer *venus_secure_alloc(struct venus_core *core,
 		dev_err(core->dev, "secure buffer assignment failed: %d; retaining pages\n",
 			ret);
 		buf->owners = 0;
+		buf->orphan = true;
 		mutex_unlock(&secure->lock);
 		return ERR_PTR(ret);
 	}
@@ -195,8 +196,10 @@ struct venus_secure_buffer *venus_secure_alloc(struct venus_core *core,
 
 	ret = iommu_map(secure->domain, buf->iova, virt_to_phys(buf->pages),
 			buf->size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-	if (ret)
+	if (ret) {
+		dev_err(core->dev, "secure buffer map failed: %d\n", ret);
 		goto reclaim;
+	}
 
 	buf->mapped = true;
 	*iova = buf->iova;
@@ -243,7 +246,8 @@ void venus_secure_reclaim(struct venus_core *core)
 
 	mutex_lock(&secure->lock);
 	list_for_each_entry_safe(buf, next, &secure->buffers, list) {
-		if (buf->orphan && venus_secure_buffer_free(secure, buf))
+		if (buf->orphan && buf->owners &&
+		    venus_secure_buffer_free(secure, buf))
 			dev_err(core->dev, "secure buffer reclaim failed; retaining pages\n");
 	}
 	mutex_unlock(&secure->lock);
@@ -265,7 +269,7 @@ void venus_secure_deinit(struct venus_core *core, bool quiesced)
 	}
 
 	list_for_each_entry_safe(buf, next, &secure->buffers, list) {
-		if (venus_secure_buffer_free(secure, buf))
+		if (buf->owners && venus_secure_buffer_free(secure, buf))
 			dev_err(core->dev, "secure buffer reclaim failed; retaining pages\n");
 	}
 

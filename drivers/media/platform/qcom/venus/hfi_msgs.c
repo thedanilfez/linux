@@ -143,6 +143,12 @@ static void event_seq_changed(struct venus_core *core, struct venus_inst *inst,
 			event.buf_count = dpb_count->fw_min_cnt;
 			size_read = sizeof(struct hfi_dpb_counts);
 			break;
+		case HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS_V5:
+			if (rem_bytes < sizeof(struct hfi_dpb_counts_v5))
+				goto error;
+
+			size_read = sizeof(struct hfi_dpb_counts_v5);
+			break;
 		default:
 			size_read = 0;
 			break;
@@ -445,11 +451,11 @@ session_get_prop_buf_req(struct hfi_msg_session_property_info_pkt *pkt,
 		return HFI_ERR_SESSION_INVALID_PARAMETER;
 
 	while (req_bytes) {
-		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
-		idx++;
-
 		if (idx >= HFI_BUFFER_TYPE_MAX)
 			return HFI_ERR_SESSION_INVALID_PARAMETER;
+
+		memcpy(&bufreq[idx], buf_req, sizeof(*bufreq));
+		idx++;
 
 		req_bytes -= sizeof(struct hfi_buffer_requirements);
 		buf_req++;
