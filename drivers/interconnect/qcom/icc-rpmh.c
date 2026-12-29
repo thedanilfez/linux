@@ -333,7 +333,10 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 
 	for (i = 0; i < qp->num_bcms; i++) {
 		qcom_icc_bcm_init(qp->bcms[i], dev);
-		qcom_icc_bcm_get_bw(qp->voter, qp->bcms[i]);
+		/* Fall back to INT_MAX initial votes if RPMh reads are unsupported. */
+		if (provider->get_bw &&
+		    qcom_icc_bcm_get_bw(qp->voter, qp->bcms[i]) == -EOPNOTSUPP)
+			provider->get_bw = NULL;
 	}
 
 	for (i = 0; i < num_nodes; i++) {

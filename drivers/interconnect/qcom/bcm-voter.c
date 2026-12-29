@@ -254,9 +254,11 @@ EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
  * qcom_icc_bcm_get_bw - get current bcm vote
  * @voter: voter used to query bcm
  * @bcm: bcm to get current vote from
+ *
+ * Return: 0 on success, or a negative error code otherwise.
  */
-void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
-			 struct qcom_icc_bcm *bcm)
+int qcom_icc_bcm_get_bw(struct bcm_voter *voter,
+			struct qcom_icc_bcm *bcm)
 {
 	struct tcs_cmd cmd = { .addr = bcm->addr };
 	int ret, i;
@@ -266,7 +268,8 @@ void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
 
 	ret = rpmh_read(voter->dev, &cmd);
 	if (ret) {
-		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+		if (ret != -EOPNOTSUPP)
+			pr_err("Error sending AMC RPMH requests (%d)\n", ret);
 		goto out;
 	}
 
@@ -281,6 +284,8 @@ void qcom_icc_bcm_get_bw(struct bcm_voter *voter,
 
 out:
 	mutex_unlock(&voter->lock);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_get_bw);
 
